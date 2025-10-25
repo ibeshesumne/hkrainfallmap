@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>HKO — Past Hour Rainfall (Pulse + Stable Init)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    html, body, #map { height: 100%; margin: 0; }
+
+    /* UI panel */
+    .panel {
+      position: absolute; z-index: 1000;
+      left: 10px; top: 10px;
+      background: rgba(255,255,255,.96);
+      padding: .5rem .75rem;
+      border-radius: .375rem;
+      box-shadow: 0 1px 4px rgba(0,0,0,.15);
+      font: 14px/1.3 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      max-width: 340px;
+    }
+    .panel .note { font-size: 12px; color:#555; margin-top:.35rem; }
+    .btn { cursor:pointer; border:1px solid #ddd; background:#fff; border-radius:4px; padding:.25rem .5rem; }
+
+    /* Legend */
+    .legend {
+      background:white; padding:.5rem .75rem; line-height:1.2;
+      border-radius:.375rem; box-shadow:0 1px 4px rgba(0,0,0,.15);
+    }
+    .bar { display:inline-block; width:12px; height:12px; margin-right:6px; vertical-align:-2px; }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <div><strong>Hong Kong — Past Hour Rainfall</strong></div>
+    <div id="obs">Loading…</div>
+    <div class="note">
+      Provisional data from HKO automatic weather stations. "M" = data unavailable.
+      Pulse = exact station location.
+    </div>
+    <div style="margin-top:.35rem;">
+      <button class="btn" id="refreshBtn">Refresh</button>
+    </div>
+  </div>
+  <div id="map"></div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script>
+  // ==========================
+  // CONFIG — set your file here
+  // ==========================
+  const STATION_GEOJSON_URL = './hourlyRainfall.json';  // <-- your station GeoJSON filename
+  const RAINFALL_API_URL    = 'https://data.weather.gov.hk/weatherAPI/opendata/hourlyRainfall.php?lang=en';
+
+  // ==========================
+  // MAP (with stability fixes)
+  // ==========================
+  const map = L.map('map', { preferCanvas: true }).setView([22.32, 114.17], 11);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 18, attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
+
+  // A) Invalidate size after the map is ready (ensures correct pixel origin)
+  map.whenReady(() => {
+    setTimeout(() => map.invalidateSize(), 0);
+  });
+  // Also on window resize
+  window.addEventListener('resize', () => map.invalidateSize());
+
+  // Legend
+  const legend = L.control({position:'bottomleft'});
+  legend.onAdd = function(){
+    const div = L.DomUtil.create('div','legend');
+    div.innerHTML = `
+      <div><strong>Rainfall (past 1h)</strong></div>
+      <div><span class="bar" style="background:#87cefa"></span>0 mm</div>
+      <div><span class="bar" style="background:#00b050"></span>1–4 mm</div>
+      <div><span class="bar" style="background:#ffd700"></span>5–9 mm</div>
+      <div><span class="bar" style="background:#ff7f00"></span>10–19 mm</div>
+      <div><span class="bar" style="background:#ff0000"></span>20–29 mm</div>
+      <div><span class="bar" style="background:#8a2be2"></span>30–69 mm</div>
+      <div><span class="bar" style="background:#4b0082"></span>≥70 mm</div>
+      <div><span class="bar" style="background:#999"></span>M (unavailable)</div>
+    `;
+    return div;
+  };
+  legend.addTo(map);
+
+  const obsEl = document.getElementById('obs');
+  const layerGroup = L.layerGroup().addTo(map);
+
+  // Styles
+  function colorFor(mm){ if(mm===null) return '#999';
+    if(mm>=70) return '#4b0082';
+    if(mm>=30) return '#8a2be2';
+    if(mm>=20) return '#ff0000';
+    if(mm>=10) return '#ff7f00';
+    if(mm>=5)  return '#ffd700';
+    if(mm>=1)  return '#00b050';
+    return '#87cefa';
+  }
+  function radiusFor(mm){ return mm===null ? 6 : Math.max(6, Math.min(28, mm*1.2+6)); }
+  function parseVal(v){ if(v==='M' || v==null) return null; const n=Number(v); return Number.isFinite(n)?n:null; }
+
+  // ==========================
+  // LOAD + RENDER
+  // ==========================
+  let stations = [];
+
+  async function loadStations(){
+    const gj = await (await fetch(STATION_GEOJSON_URL, {cache:'no-store'})).json();
+    stations = gj.features || [];
+
+    // Fit to station bounds and WAIT for moveend (B)
+    const pts = stations
+      .map(f => f.geometry?.coordinates)
+      .filter(c => Array.isArray(c) && c.length === 2)
+      .map(([x,y]) => [y,x]);
+
+    if (pts.length) {
+      const b = L.latLngBounds(pts).pad(0.1);
+      map.fitBounds(b);
+      // C) Wait until the map has settled before first render
+      await new Promise(resolve => map.once('moveend', resolve));
+    }
+  }
+
+  async function fetchRainfall(){
+    const r = await fetch(RAINFALL_API_URL, {cache:'no-store'});
+    if (!r.ok) throw new Error('Rainfall API error ' + r.status);
+    return r.json();
+  }
+
+  function render(rain){
+    layerGroup.clearLayers();
+    const list = rain?.hourlyRainfall || [];
+    const byID = new Map(list.map(d => [(d.automaticWeatherStationID||'').toUpperCase(), d]));
+    let obsTime = rain?.obsTime || '';
+
+    stations.forEach(f => {
+      const p = f.properties || {}, g = f.geometry || {};
+      const coords = g.coordinates;
+      if (!coords || coords.length !== 2) return;
+
+      const id = (p.automaticWeatherStationID || '').toUpperCase();
+      const name = p.automaticWeatherStation_en || id || 'Unknown';
+      const rec = byID.get(id);
+      const mm = rec ? parseVal(rec.value ?? rec.value1 ?? rec.rainfall ?? rec.Rainfall_mm) : null;
+      if (rec?.obsTime) obsTime = rec.obsTime;
+
+      const latlng = [coords[1], coords[0]];
+      const color  = colorFor(mm);
+      const radius = radiusFor(mm);
+
+      const popup = `
+        <strong>${name}</strong><br>
+        ${mm===null ? 'Data unavailable (M)' : `${mm} mm`}<br>
+        <div style="color:#666;margin-top:.25rem">
+          ID: ${id || '-'}${p.data_url ? ` · <a href="${p.data_url}" target="_blank" rel="noopener">station JSON</a>` : ''}
+        </div>`;
+
+      // Rainfall intensity circle
+      const rainMarker = L.circleMarker(latlng, {
+        radius, color, weight: 1.5, fillColor: color, fillOpacity: 0.7
+      }).bindPopup(popup);
+
+      // Fixed-size white circle for exact station point (always 5px radius regardless of zoom)
+      const pulseMarker = L.circleMarker(latlng, {
+        radius: 5,
+        fillColor: 'white',
+        fillOpacity: 0.9,
+        color: 'black',
+        weight: 2,
+        interactive: false  // Let clicks pass through to the rain marker
+      });
+
+      L.layerGroup([rainMarker, pulseMarker]).addTo(layerGroup);
+    });
+
+    obsEl.textContent = obsTime ? `Obs time: ${obsTime}` : '';
+  }
+
+  async function refresh(){
+    try{
+      if (!stations.length) await loadStations();   // ensures fitBounds + moveend completed
+      const rainfall = await fetchRainfall();
+      render(rainfall);
+    }catch(e){
+      console.error(e);
+      obsEl.textContent = 'Failed to load data.';
+      alert(e.message || String(e));
+    }
+  }
+
+  document.getElementById('refreshBtn').addEventListener('click', refresh);
+  refresh();
+  setInterval(refresh, 5 * 60 * 1000); // auto-refresh every 5 minutes
+  </script>
+</body>
+</html>
